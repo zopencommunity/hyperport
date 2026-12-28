@@ -1,0 +1,10 @@
+lop-env.local
+vendor/
+rust-zos-vendor.txt
+.zos-verified
+hyper/
+tokio/
+install/
+log.STABLE/
+*.zos.pax.Z
+rust_transfer_manifest.txt

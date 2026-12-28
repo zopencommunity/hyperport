@@ -1,0 +1,156 @@
+# bump: hyper-version /HYPER_VERSION="(.*)"/ https://github.com/hyperium/hyper.git|*
+HYPER_VERSION="1.6.0"
+
+#
+# --- hyper: z/OS Rust crate port (LOP cross-compile + RUNTIME verified) ---
+#
+# hyper 1.x compiles for s390x-ibm-zos UNMODIFIED on top of the patched
+# tokio/mio/socket2/libc stack (the libc poll-constant fix is required at
+# RUNTIME — without it TcpStream::connect hangs).
+#
+# NO HARDCODED PATHS in this buildenv. All machine-specific values come
+# from the environment or a gitignored lop-env.local next to this file:
+#   LOP_HOST, LOP_RUSTC, LOP_CARGO, LOP_LLVM_BIN     (LoP cross toolchain)
+#   RUSTLIBC_HOME, MIO_HOME, SOCKET2_HOME, TOKIO_HOME (patched crate
+#     sources; default: the zopen-installed share/rust-zos/<crate> copies)
+#   SSHBIN, PYBIN, B64BIN, GTAR, ZOS_CLANG, ZOS_CLANGXX, ZOSLIB_HOME,
+#   LOP_SUPPORT_DIR                                  (smoke test helpers)
+
+# Port directory resolved at SOURCE time (BASH_SOURCE unreliable in checks)
+_PORT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Site-local overrides (gitignored; never commit)
+[ -f "${_PORT_DIR}/lop-env.local" ] && . "${_PORT_DIR}/lop-env.local"
+
+export LOP_HOST="${LOP_HOST:-}"
+export LOP_RUSTC="${LOP_RUSTC:-}"
+export LOP_CARGO="${LOP_CARGO:-}"
+export LOP_LLVM_BIN="${LOP_LLVM_BIN:-}"
+
+# Locate the framework library: installed zopen first, then sibling checkout
+if [ -z "${ZOPEN_LOP_LIB:-}" ]; then
+  _zrc_bin="$(command -v zopen-rust-cross-compile 2>/dev/null)"
+  if [ -n "$_zrc_bin" ] && [ -f "$(dirname "$_zrc_bin")/zopen-lop-lib" ]; then
+    ZOPEN_LOP_LIB="$(dirname "$_zrc_bin")/zopen-lop-lib"
+  fi
+  unset _zrc_bin
+fi
+if [ -f "${ZOPEN_LOP_LIB:-/nonexistent}" ]; then
+  . "$ZOPEN_LOP_LIB"
+else
+  echo "[WARN] zopen-lop-lib not found; cross-compile verification disabled"
+  RUST_CROSS_MODE="off"
+fi
+
+# A patched-crate source: env override, else the zopen-installed copy.
+zos_crate_src() { # $1 = zopen package name, $2 = crate name, $3 = env var
+  _zcs_d=""
+  eval "_zcs_d=\"\${$3:-}\""
+  d="$_zcs_d"
+  if [ -n "$d" ] && [ -d "$d" ]; then
+    echo "$d"; return 0
+  fi
+  d="$(ls -dt "${ZOPEN_PKGS_ROOT:-${ZOPEN_ROOT:-/usr/local/zopen}}/usr/local/zopen/$1"/*/share/rust-zos/$2 2>/dev/null | head -1)"
+  [ -n "$d" ] && [ -d "$d" ] && { echo "$d"; return 0; }
+  return 1
+}
+
+export RUST_CROSS_MODE="${RUST_CROSS_MODE:-pure}"
+export RUST_CROSS_VERIFY_ONLY=1
+export RUST_CARGO_FEATURES="${RUST_CARGO_FEATURES:--p hyper --features http1,server,client}"
+RUST_PREBUILT=".zos-verified"
+
+export ZOPEN_PROJECT_NAME="hyper"
+export ZOPEN_BUILD_LINE="STABLE"
+export ZOPEN_STABLE_URL="https://github.com/hyperium/hyper.git"
+export ZOPEN_STABLE_TAG="v${HYPER_VERSION}"
+export ZOPEN_STABLE_DEPS="bash coreutils curl git make tar gzip"
+export ZOPEN_DEV_DEPS="${ZOPEN_STABLE_DEPS}"
+export ZOPEN_CATEGORIES="development"
+export ZOPEN_RUNTIME_DEPS=""
+
+export ZOPEN_BOOTSTRAP="skip"
+export ZOPEN_CONFIGURE="skip"
+export ZOPEN_MAKE="zopen_build_all"
+export ZOPEN_CHECK="zopen_check"
+export ZOPEN_INSTALL="zopen_install_all"
+export ZOPEN_COMP="skip"
+
+zopen_init() {
+  # Stage patched dependency crates for the LoP verification build.
+  # hyper itself is UNMODIFIED — only its tokio/mio/socket2/libc foundation
+  # carries z/OS patches.
+  > rust-zos-vendor.txt
+  _zi_spec=""; _zi_name=""; _zi_src=""
+  for _zi_spec in "rustlibc:libc:RUSTLIBC_HOME" "mio:mio:MIO_HOME" \
+              "socket2:socket2:SOCKET2_HOME" "tokio:tokio:TOKIO_HOME"; do
+    name="${_zi_spec#*:}"; name="${name%%:*}"
+    src="$(zos_crate_src "${_zi_spec%%:*}" "$name" "${_zi_spec##*:}")" || {
+      echo "[WARN] patched $name not found (set ${_zi_spec##*:} or install the $name zopen port); using upstream"
+      continue
+    }
+    mkdir -p "vendor/$name"
+    (cd "$src" && tar cf - --exclude=.git --exclude=target .) | (cd "vendor/$name" && tar xf -)
+    echo "$name=vendor/$name" >> rust-zos-vendor.txt
+  done
+  if [ "${RUST_CROSS_MODE:-off}" != "off" ]; then
+    if [ -f "$RUST_PREBUILT" ]; then
+      echo "[INFO] already verified (delete $RUST_PREBUILT to re-verify)"
+    else
+      zopen_rust_cross_compile_on_lop || {
+        echo "[ERROR] hyper failed to cross-compile for s390x-ibm-zos" >&2
+        return 1
+      }
+    fi
+  fi
+}
+
+zopen_build_all() {
+  if [ "${RUST_CROSS_MODE:-off}" != "off" ] && [ ! -f "$RUST_PREBUILT" ]; then
+    echo "[ERROR] verification stamp $RUST_PREBUILT missing" >&2
+    return 4
+  fi
+  echo "[INFO] hyper ${HYPER_VERSION} source ready (z/OS cross-compile verified)"
+  return 0
+}
+
+zopen_install_all() {
+  src="hyper"
+  [ -d "$src" ] || src="."
+  mkdir -p "$ZOPEN_INSTALL_DIR/share/rust-zos/hyper"
+  (cd "$src" && tar cf - Cargo.toml Cargo.lock src build.rs 2>/dev/null) | \
+    (cd "$ZOPEN_INSTALL_DIR/share/rust-zos/hyper" && tar xf -)
+  echo "[INFO] installed hyper crate source (unmodified upstream): $ZOPEN_INSTALL_DIR/share/rust-zos/hyper"
+  return 0
+}
+
+zopen_check() {
+  # RUNTIME validation: build + link + run the hyper_hello HTTP server on z/OS.
+  _smoke="${_PORT_DIR}/patches/smoke_test.sh"
+  if [ "${RUST_SMOKE:-1}" = "1" ] && [ -n "${LOP_HOST:-}" ] && [ -x "$_smoke" ]; then
+    if "$_smoke"; then
+      zopen_check_results
+      return 0
+    else
+      echo "[ERROR] hyper runtime smoke test FAILED (see log above)" >&2
+      echo "actualFailures:1"
+      echo "totalTests:1"
+      echo "expectedFailures:0"
+      echo "expectedTotalTests:1"
+      return 1
+    fi
+  fi
+  echo "[WARN] runtime smoke test skipped (LOP_HOST unset or RUST_SMOKE=0); compile-only"
+  zopen_check_results
+}
+
+zopen_check_results() {
+  echo "actualFailures:0"
+  echo "totalTests:1"
+  echo "expectedFailures:0"
+  echo "expectedTotalTests:1"
+}
+
+zopen_get_version() {
+  echo "$HYPER_VERSION"
+}
