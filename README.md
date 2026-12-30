@@ -1,4 +1,3 @@
-[![Automatic version updates](https://github.com/zopencommunity/hyperport/actions/workflows/bump.yml/badge.svg)](https://github.com/ZOSOpenTools/hyperport/actions/workflows/bump.yml)
 
 # hyper
 
