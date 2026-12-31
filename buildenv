@@ -1,5 +1,5 @@
 # bump: hyper-version /HYPER_VERSION="(.*)"/ https://github.com/hyperium/hyper.git|*
-HYPER_VERSION="1.6.0"
+HYPER_VERSION="1.13.1"
 
 #
 # --- hyper: z/OS Rust crate port (LOP cross-compile + RUNTIME verified) ---
